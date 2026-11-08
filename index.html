@@ -2915,7 +2915,7 @@
             const latestData = processed.length > 0 ? processed[processed.length - 1] : null;
             updateOverviewCards(latestData);
             updateTextSummary(latestData, selectedMembers);
-            renderCharts(processed);
+            renderCharts(processed, selectedMembers);
             renderMonthlyTable(processed);
             renderHoldingsTable(latestData, selectedMembers);
             stalePages.dashboard = false;
@@ -3198,23 +3198,49 @@
             return new Chart(document.getElementById(canvasId).getContext('2d'), config);
         }
 
-        function renderCharts(processedData) {
+        function renderCharts(processedData, selectedMembers = getSelectedMembers()) {
             const latest = processedData.length > 0 ? processedData[processedData.length - 1] : null;
             let pieConfig = null;
             let lineConfig = null;
             if (latest) {
                 const totalAssets = latest.totalAssets || 1;
+                const pct = (value) => ((value / totalAssets) * 100).toFixed(1);
+                const money = (value) => '$' + value.toLocaleString();
                 const sortedAssetEntries = Object.entries(latest.assets).filter(([_, value]) => value > 0).sort((a, b) => b[1] - a[1]);
                 pieConfig = {
                     type: 'pie',
                     data: {
-                        labels: sortedAssetEntries.map(([key, value]) => `${categoryLabels[key]} (${((value / totalAssets) * 100).toFixed(1)}%)`),
+                        labels: sortedAssetEntries.map(([key, value]) => `${categoryLabels[key]} (${pct(value)}%)`),
                         datasets: [{
                             data: sortedAssetEntries.map(([_, value]) => value),
                             backgroundColor: pieRankColors(sortedAssetEntries.length),
                         }]
                     },
-                    options: { responsive: true, plugins: { legend: { position: 'top' } } }
+                    options: {
+                        responsive: true,
+                        plugins: {
+                            legend: { position: 'top' },
+                            tooltip: {
+                                callbacks: {
+                                    // Slice amount and share, then the merged holdings for detail-bearing categories
+                                    // (same breakdown as the holdings table; leverage noted only when it is not 1x)
+                                    label: (ctx) => {
+                                        const entry = sortedAssetEntries[ctx.dataIndex];
+                                        if (!entry) return '';
+                                        const [key, value] = entry;
+                                        const lines = [`${categoryLabels[key]}: ${money(value)} (${pct(value)}%)`];
+                                        if (detailSupportedKeys.includes(key)) {
+                                            getAssetCategoryHoldings(latest, key, selectedMembers).forEach(holding => {
+                                                const lev = holding.leverage !== 1 ? ` (${holding.leverage}x)` : '';
+                                                lines.push(`  · ${holding.name}${lev}: ${money(holding.value)}`);
+                                            });
+                                        }
+                                        return lines;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 };
                 lineConfig = {
                     type: 'line',
@@ -3291,6 +3317,73 @@
             }
         }
 
+        // One asset category's holdings across the selected members: same-name items merged (trim, ignore case),
+        // any total not covered by details becomes 「未分類 [類別]」. Sorted by book value, largest first.
+        // Shared by the holdings table and the asset pie tooltip so both show the same breakdown.
+        function getAssetCategoryHoldings(latestData, key, selectedMembers) {
+            let detailsArr = [];
+            let unclassifiedSum = 0;
+
+            selectedMembers.forEach(m => {
+                const assetObj = latestData.originalAssets && latestData.originalAssets[key] ? latestData.originalAssets[key][m] : null;
+                if (assetObj !== undefined && assetObj !== null) {
+                    if (typeof assetObj === 'number') {
+                        unclassifiedSum += assetObj;
+                    } else if (typeof assetObj === 'object') {
+                        const total = assetObj.total || 0;
+                        const details = assetObj.details || [];
+                        const detailsSum = details.reduce((sum, d) => sum + (d.value || 0), 0);
+
+                        detailsArr = detailsArr.concat(details);
+                        if (total > detailsSum) {
+                            unclassifiedSum += (total - detailsSum);
+                        }
+                    }
+                }
+            });
+
+            // Case-insensitive merge of holdings (PRD requirement)
+            const grouped = {};
+            detailsArr.forEach(d => {
+                const name = (d.name || '').trim();
+                if (name) {
+                    const normKey = name.toUpperCase();
+                    if (!grouped[normKey]) {
+                        grouped[normKey] = { name: name, value: 0, exposure: 0 };
+                    }
+                    const v = (d.value || 0);
+                    const lev = (d.leverage !== undefined && d.leverage !== null) ? Number(d.leverage) : 1;
+                    const leverage = isNaN(lev) ? 1 : lev;
+                    grouped[normKey].value += v;
+                    grouped[normKey].exposure += v * leverage;
+                }
+            });
+
+            const holdings = [];
+            Object.values(grouped).forEach(entry => {
+                if (entry.value > 0 || entry.exposure > 0) {
+                    const effLev = entry.value > 0 ? (entry.exposure / entry.value) : 1;
+                    holdings.push({
+                        name: entry.name,
+                        value: entry.value,
+                        exposure: entry.exposure,
+                        leverage: Math.round(effLev * 100) / 100
+                    });
+                }
+            });
+
+            if (unclassifiedSum > 0) {
+                holdings.push({
+                    name: `未分類 ${categoryLabels[key]}`,
+                    value: unclassifiedSum,
+                    exposure: unclassifiedSum,
+                    leverage: 1
+                });
+            }
+
+            return holdings.sort((a, b) => b.value - a.value);
+        }
+
         function renderHoldingsTable(latestData, selectedMembers) {
             const tableBody = document.getElementById('holdings-table-body');
             if (!tableBody) return;
@@ -3305,76 +3398,20 @@
             let holdings = [];
 
             const selectedCategories = getSelectedCategories();
-            
+
             selectedCategories.forEach(key => {
                 const categoryValue = latestData.assets[key] || 0;
                 if (categoryValue <= 0) return;
 
                 if (detailSupportedKeys.includes(key)) {
-                    let detailsArr = [];
-                    let unclassifiedSum = 0;
-
-                    selectedMembers.forEach(m => {
-                        const assetObj = latestData.originalAssets[key] ? latestData.originalAssets[key][m] : null;
-                        if (assetObj !== undefined && assetObj !== null) {
-                            if (typeof assetObj === 'number') {
-                                unclassifiedSum += assetObj;
-                            } else if (typeof assetObj === 'object') {
-                                const total = assetObj.total || 0;
-                                const details = assetObj.details || [];
-                                const detailsSum = details.reduce((sum, d) => sum + (d.value || 0), 0);
-                                
-                                detailsArr = detailsArr.concat(details);
-                                if (total > detailsSum) {
-                                    unclassifiedSum += (total - detailsSum);
-                                }
-                            }
-                        }
-                    });
-
-                    // Case-insensitive merge of holdings (PRD requirement)
-                    const grouped = {};
-                    detailsArr.forEach(d => {
-                        const name = (d.name || '').trim();
-                        if (name) {
-                            const normKey = name.toUpperCase();
-                            if (!grouped[normKey]) {
-                                grouped[normKey] = { name: name, value: 0, exposure: 0 };
-                            }
-                            const v = (d.value || 0);
-                            const lev = (d.leverage !== undefined && d.leverage !== null) ? Number(d.leverage) : 1;
-                            const leverage = isNaN(lev) ? 1 : lev;
-                            grouped[normKey].value += v;
-                            grouped[normKey].exposure += v * leverage;
-                        }
-                    });
-
-                    Object.values(grouped).forEach(entry => {
-                        if (entry.value > 0 || entry.exposure > 0) {
-                            const effLev = entry.value > 0 ? (entry.exposure / entry.value) : 1;
-                            holdings.push({
-                                name: entry.name,
-                                categoryKey: key,
-                                categoryLabel: categoryLabels[key],
-                                value: entry.value,
-                                exposure: entry.exposure,
-                                leverage: Math.round(effLev * 100) / 100,
-                                categoryTotal: categoryValue
-                            });
-                        }
-                    });
-
-                    if (unclassifiedSum > 0) {
+                    getAssetCategoryHoldings(latestData, key, selectedMembers).forEach(entry => {
                         holdings.push({
-                            name: `未分類 ${categoryLabels[key]}`,
+                            ...entry,
                             categoryKey: key,
                             categoryLabel: categoryLabels[key],
-                            value: unclassifiedSum,
-                            exposure: unclassifiedSum,
-                            leverage: 1,
                             categoryTotal: categoryValue
                         });
-                    }
+                    });
                 } else {
                     holdings.push({
                         name: categoryLabels[key],
